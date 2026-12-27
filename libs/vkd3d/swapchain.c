@@ -128,6 +128,7 @@ struct dxgi_vk_swap_chain_present_request
     };
     bool low_latency_update_requested;
     bool modifies_hdr_metadata;
+    bool keep_shape;
 };
 
 struct present_wait_entry
@@ -158,6 +159,7 @@ struct platform_sleep_state
 struct dxgi_vk_swap_chain
 {
     IDXGIVkSwapChain2 IDXGIVkSwapChain_iface;
+    IDXGIVkPictureShape *picture_shape;
     struct d3d12_command_queue *queue;
 
     LONG refcount;
@@ -591,6 +593,9 @@ static void dxgi_vk_swap_chain_cleanup_common(struct dxgi_vk_swap_chain *chain)
             vkd3d_resource_decref((ID3D12Resource *)&chain->user.backbuffers[i]->ID3D12Resource_iface);
         VK_CALL(vkDestroyImageView(chain->queue->device->vk_device, chain->user.vk_image_views[i], NULL));
     }
+
+    if (chain->picture_shape)
+        IDXGIVkPictureShape_Release(chain->picture_shape);
 }
 
 static void dxgi_vk_swap_chain_cleanup(struct dxgi_vk_swap_chain *chain)
@@ -1148,6 +1153,8 @@ static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_Present(IDXGIVkSwapChain2 *i
     request->modifies_hdr_metadata = chain->user.modifies_hdr_metadata;
     request->begin_frame_time_ns = chain->user.begin_frame_time_ns;
     request->low_latency_frame_id = 0;
+    request->keep_shape = chain->picture_shape &&
+            IDXGIVkPictureShape_KeepShape(chain->picture_shape, chain->desc.Width, chain->desc.Height);
 
     chain->user.modifies_hdr_metadata = false;
 
@@ -2453,7 +2460,25 @@ static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *cha
     {
         viewport.width = chain->present.backbuffer_width;
         viewport.height = chain->present.backbuffer_height;
+
+        if (chain->request.keep_shape)
+        {
+            /* Don't stretch the picture to a screen of another shape. */
+            uint64_t a = (uint64_t)chain->present.backbuffer_width * chain->desc.Height;
+            uint64_t b = (uint64_t)chain->present.backbuffer_height * chain->desc.Width;
+
+            if (a > b)
+                viewport.width = (float)max(b / chain->desc.Height, 1);
+            else
+                viewport.height = (float)max(a / chain->desc.Width, 1);
+            viewport.x = floorf((chain->present.backbuffer_width - viewport.width) / 2.0f);
+            viewport.y = floorf((chain->present.backbuffer_height - viewport.height) / 2.0f);
+        }
     }
+
+    if (viewport.width != (float)chain->present.backbuffer_width ||
+            viewport.height != (float)chain->present.backbuffer_height)
+        attachment_info.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 
     /* Avoids having to go back to legacy heap. */
     blit_command = !blank_present &&
@@ -3901,6 +3926,11 @@ static HRESULT dxgi_vk_swap_chain_init(struct dxgi_vk_swap_chain *chain, IDXGIVk
 
     chain->swapchain_maintenance1 =
             queue->device->device_info.swapchain_maintenance1_features.swapchainMaintenance1 == VK_TRUE;
+
+    /* An older DXGI does not know this. DXGI_SCALING_NONE is not stretched to begin with. */
+    if (pDesc->Scaling == DXGI_SCALING_NONE || FAILED(IDXGIVkSurfaceFactory_QueryInterface(pFactory,
+            &IID_IDXGIVkPictureShape, (void **)&chain->picture_shape)))
+        chain->picture_shape = NULL;
 
     INFO("Creating swapchain (%u x %u), BufferCount = %u.\n",
             pDesc->Width, pDesc->Height, pDesc->BufferCount);
