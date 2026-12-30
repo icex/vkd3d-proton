@@ -1,5 +1,5 @@
 # For maintainers: remember to update vcs_tag(fallback) as well
-project('vkd3d-proton', ['c', 'cpp'], version : '3.1.0', meson_version : '>= 0.49', default_options : [
+project('vkd3d-proton', ['c', 'cpp'], version : '3.2.0', meson_version : '>= 0.49', default_options : [
   'warning_level=2', 'c_std=c11', 'cpp_std=c++17'
 ])
 
@@ -80,6 +80,15 @@ idl_generator = generator(idl_compiler,
   output    : [ '@BASENAME@.h' ],
   arguments : [ '-h', '-o', '@OUTPUT@', '@INPUT@' ])
 
+py3 = find_program('python3')
+workaround_generator = generator(py3,
+  output    : [ '@BASENAME@.h' ],
+  arguments : [ join_paths(meson.source_root(), 'programs/generate_app_workarounds.py'), '--output', '@OUTPUT@', '@INPUT@' ])
+
+db_generator = generator(py3,
+  output    : [ '@BASENAME@.h' ],
+  arguments : [ join_paths(meson.source_root(), 'programs/generate_app_db.py'), '--output', '@OUTPUT@', '@INPUT@' ])
+
 glsl_compiler  = find_program('glslang', 'glslangValidator')
 glsl_args = [ '-V', '--target-env', 'vulkan1.3', '--vn', '@BASENAME@', '@INPUT@', '-o', '@OUTPUT@', '--depfile', '@DEPFILE@', '--quiet' ]
 glsl_generator = generator(glsl_compiler,
@@ -89,13 +98,15 @@ glsl_generator = generator(glsl_compiler,
 
 threads_dep = dependency('threads')
 
-if vkd3d_platform == 'linux'
+if vkd3d_platform == 'linux' or vkd3d_platform == 'android'
   lib_dl           = vkd3d_compiler.find_library('dl')
   vkd3d_extra_libs = [ lib_dl, threads_dep ]
 elif vkd3d_platform == 'windows'
   lib_dxgi         = vkd3d_compiler.find_library('dxgi')
   lib_gdi32        = vkd3d_compiler.find_library('gdi32')
-  vkd3d_extra_libs = [ threads_dep ]
+  lib_version      = vkd3d_compiler.find_library('version')
+  lib_pathcch      = vkd3d_compiler.find_library('pathcch')
+  vkd3d_extra_libs = [ threads_dep, lib_version, lib_pathcch ]
 else
   error('Unknown platform')
 endif
@@ -130,7 +141,7 @@ if cpu_family == 'x86'
 
   # Need to link against libatomic for 64-bit atomic emulation on x86
   # when using clang.
-  if vkd3d_platform == 'linux'
+  if vkd3d_platform == 'linux' or vkd3d_platform == 'android'
     if vkd3d_is_clang
       lib_atomic = vkd3d_compiler.find_library('atomic')
       vkd3d_extra_libs += lib_atomic
@@ -188,7 +199,7 @@ else
   lib_d3d12 = d3d12_dep
 endif
 
-if vkd3d_platform == 'linux'
+if vkd3d_platform == 'linux' or vkd3d_platform == 'android'
   pkg = import('pkgconfig')
   pkg.generate(d3d12_lib, filebase : 'libvkd3d-proton-d3d12', subdirs : 'vkd3d-proton', description : 'The vkd3d-proton D3D12 implementation')
   install_headers('include/vkd3d_vk_includes.h', 'include/vkd3d_types.h', 'include/vkd3d_win32.h', 'include/vkd3d_windows.h', subdir : 'vkd3d-proton')

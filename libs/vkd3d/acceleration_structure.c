@@ -18,6 +18,7 @@
 
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 #include "vkd3d_private.h"
+#include "vkd3d_ext_nvapi_types.h"
 
 #define RT_TRACE TRACE
 
@@ -43,6 +44,8 @@ static VkBuildAccelerationStructureFlagsKHR d3d12_build_flags_to_vk(
     }
     if (flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DISABLE_OMMS)
         vk_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DISABLE_OPACITY_MICROMAPS_BIT_KHR;
+    if (flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DATA_ACCESS_SM_6_10_PREVIEW)
+        vk_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR;
 
     return vk_flags;
 }
@@ -66,6 +69,13 @@ uint32_t vkd3d_acceleration_structure_get_geometry_count(
         return 1;
     else
         return desc->NumDescs;
+}
+
+bool vkd3d_acceleration_structure_needs_geometry_data(const struct d3d12_device *device)
+{
+    return device->device_info.supports_opacity_micromap ||
+            device->device_info.ray_tracing_linear_swept_spheres_features_nv.spheres ||
+            device->device_info.ray_tracing_linear_swept_spheres_features_nv.linearSweptSpheres;
 }
 
 static void vkd3d_acceleration_structure_convert_triangles(const struct d3d12_device *device,
@@ -113,17 +123,146 @@ static void vkd3d_acceleration_structure_convert_triangles(const struct d3d12_de
     RT_TRACE("  Vertex stride: %"PRIu64" bytes\n", desc->VertexBuffer.StrideInBytes);
 }
 
+static bool vkd3d_acceleration_structure_convert_sphere_formats(const struct d3d12_device *device,
+        DXGI_FORMAT vertex_format, DXGI_FORMAT radius_format, VkFormat *vk_vertex_format, VkFormat *vk_radius_format)
+{
+    const struct vkd3d_format *vertex, *radius;
+
+    vertex = vkd3d_get_format(device, vertex_format, false);
+    radius = vkd3d_get_format(device, radius_format, false);
+
+    if (!vertex || !(vertex->vk_format_features_buffer & VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR))
+    {
+        ERR("Unsupported sphere vertex format %#x.\n", vertex_format);
+        return false;
+    }
+
+    if ((radius_format != DXGI_FORMAT_R32_FLOAT && radius_format != DXGI_FORMAT_R16_FLOAT) ||
+            !radius || !(radius->vk_format_features_buffer & VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_RADIUS_BUFFER_BIT_NV))
+    {
+        ERR("Unsupported sphere radius format %#x.\n", radius_format);
+        return false;
+    }
+
+    *vk_vertex_format = vertex->vk_format;
+    *vk_radius_format = radius->vk_format;
+    return true;
+}
+
+static bool vkd3d_acceleration_structure_convert_sphere_index_type(const struct d3d12_device *device,
+        DXGI_FORMAT format, VkIndexType *index_type)
+{
+    switch (format)
+    {
+        case DXGI_FORMAT_UNKNOWN:
+            *index_type = VK_INDEX_TYPE_NONE_KHR;
+            return true;
+        case DXGI_FORMAT_R32_UINT:
+            *index_type = VK_INDEX_TYPE_UINT32;
+            return true;
+        case DXGI_FORMAT_R16_UINT:
+            *index_type = VK_INDEX_TYPE_UINT16;
+            return true;
+        case DXGI_FORMAT_R8_UINT:
+            ERR("UINT8 sphere indices are not supported in Vulkan.\n");
+            return false;
+        default:
+            ERR("Unsupported sphere index format %#x.\n", format);
+            return false;
+    }
+}
+
+static bool vkd3d_acceleration_structure_convert_spheres(const struct d3d12_device *device,
+        const D3D12_VK_EXT_RAYTRACING_GEOMETRY_SPHERES_DESC_NVAPI *desc,
+        VkAccelerationStructureGeometryKHR *geometry_info,
+        VkAccelerationStructureGeometrySpheresDataNV *spheres, uint32_t *primitive_count)
+{
+    if (!vkd3d_acceleration_structure_convert_sphere_formats(device,
+            desc->VertexPositionFormat, desc->VertexRadiusFormat, &spheres->vertexFormat, &spheres->radiusFormat) ||
+            !vkd3d_acceleration_structure_convert_sphere_index_type(device, desc->IndexFormat, &spheres->indexType))
+        return false;
+
+    spheres->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_SPHERES_DATA_NV;
+    spheres->vertexData.deviceAddress = desc->VertexPositionBuffer.StartAddress;
+    spheres->vertexStride = desc->VertexPositionBuffer.StrideInBytes;
+    spheres->radiusData.deviceAddress = desc->VertexRadiusBuffer.StartAddress;
+    spheres->radiusStride = desc->VertexRadiusBuffer.StrideInBytes;
+    spheres->indexData.deviceAddress = spheres->indexType == VK_INDEX_TYPE_NONE_KHR ? 0 : desc->IndexBuffer.StartAddress;
+    spheres->indexStride = desc->IndexBuffer.StrideInBytes;
+    *primitive_count = spheres->indexType == VK_INDEX_TYPE_NONE_KHR ? desc->VertexCount : desc->IndexCount;
+
+    geometry_info->geometryType = VK_GEOMETRY_TYPE_SPHERES_NV;
+    vk_prepend_struct(geometry_info, spheres);
+    return true;
+}
+
+static bool vkd3d_acceleration_structure_convert_lss(const struct d3d12_device *device,
+        const D3D12_VK_EXT_RAYTRACING_GEOMETRY_LSS_DESC_NVAPI *desc,
+        VkAccelerationStructureGeometryKHR *geometry_info,
+        VkAccelerationStructureGeometryLinearSweptSpheresDataNV *lss, uint32_t *primitive_count)
+{
+    if (!vkd3d_acceleration_structure_convert_sphere_formats(device,
+            desc->VertexPositionFormat, desc->VertexRadiusFormat, &lss->vertexFormat, &lss->radiusFormat) ||
+            !vkd3d_acceleration_structure_convert_sphere_index_type(device, desc->IndexFormat, &lss->indexType))
+        return false;
+
+    switch (desc->PrimitiveFormat)
+    {
+        case D3D12_VK_EXT_RAYTRACING_LSS_PRIMITIVE_FORMAT_NVAPI_LIST:
+            lss->indexingMode = VK_RAY_TRACING_LSS_INDEXING_MODE_LIST_NV;
+            break;
+        case D3D12_VK_EXT_RAYTRACING_LSS_PRIMITIVE_FORMAT_NVAPI_SUCCESSIVE_IMPLICIT:
+            /* Prebuild queries may omit buffer addresses. */
+            if (lss->indexType == VK_INDEX_TYPE_NONE_KHR)
+            {
+                ERR("Successive LSS indexing requires an index buffer.\n");
+                return false;
+            }
+            lss->indexingMode = VK_RAY_TRACING_LSS_INDEXING_MODE_SUCCESSIVE_NV;
+            break;
+        default:
+            ERR("Unsupported LSS primitive format %#x.\n", desc->PrimitiveFormat);
+            return false;
+    }
+
+    switch (desc->EndcapMode)
+    {
+        case D3D12_VK_EXT_RAYTRACING_LSS_ENDCAP_MODE_NVAPI_NONE:
+            lss->endCapsMode = VK_RAY_TRACING_LSS_PRIMITIVE_END_CAPS_MODE_NONE_NV;
+            break;
+        case D3D12_VK_EXT_RAYTRACING_LSS_ENDCAP_MODE_NVAPI_CHAINED:
+            lss->endCapsMode = VK_RAY_TRACING_LSS_PRIMITIVE_END_CAPS_MODE_CHAINED_NV;
+            break;
+        default:
+            ERR("Unsupported LSS endcap mode %#x.\n", desc->EndcapMode);
+            return false;
+    }
+
+    lss->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_LINEAR_SWEPT_SPHERES_DATA_NV;
+    lss->vertexData.deviceAddress = desc->VertexPositionBuffer.StartAddress;
+    lss->vertexStride = desc->VertexPositionBuffer.StrideInBytes;
+    lss->radiusData.deviceAddress = desc->VertexRadiusBuffer.StartAddress;
+    lss->radiusStride = desc->VertexRadiusBuffer.StrideInBytes;
+    lss->indexData.deviceAddress = lss->indexType == VK_INDEX_TYPE_NONE_KHR ? 0 : desc->IndexBuffer.StartAddress;
+    lss->indexStride = desc->IndexBuffer.StrideInBytes;
+    *primitive_count = desc->PrimitiveCount;
+
+    geometry_info->geometryType = VK_GEOMETRY_TYPE_LINEAR_SWEPT_SPHERES_NV;
+    vk_prepend_struct(geometry_info, lss);
+    return true;
+}
+
 bool vkd3d_acceleration_structure_convert_inputs(struct d3d12_device *device,
         const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *desc,
         VkAccelerationStructureBuildGeometryInfoKHR *build_info,
         VkAccelerationStructureGeometryKHR *geometry_infos,
-        VkAccelerationStructureTrianglesOpacityMicromapKHR *omm_triangles_infos,
+        union vkd3d_acceleration_structure_geometry_data *geometry_data,
         VkAccelerationStructureBuildRangeInfoKHR *range_infos,
         uint32_t *primitive_counts)
 {
+    const D3D12_VK_EXT_RAYTRACING_GEOMETRY_DESC *ext_geom_desc;
     VkAccelerationStructureGeometryAabbsDataKHR *aabbs;
     const D3D12_RAYTRACING_GEOMETRY_DESC *geom_desc;
-    bool have_triangles, have_aabbs;
     uint32_t primitive_count;
     unsigned int i;
 
@@ -159,8 +298,8 @@ bool vkd3d_acceleration_structure_convert_inputs(struct d3d12_device *device,
         /* There is risk of desc->NumDescs being != 1, although it should not happen. */
         memset(geometry_infos, 0, sizeof(*geometry_infos));
         /* Safety since we check for sentinel when completing batch. */
-        if (omm_triangles_infos)
-            memset(omm_triangles_infos, 0, sizeof(*omm_triangles_infos));
+        if (geometry_data)
+            memset(geometry_data, 0, sizeof(*geometry_data));
         geometry_infos[0].sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
         geometry_infos[0].geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
         geometry_infos[0].geometry.instances.sType =
@@ -187,13 +326,10 @@ bool vkd3d_acceleration_structure_convert_inputs(struct d3d12_device *device,
     }
     else
     {
-        have_triangles = false;
-        have_aabbs = false;
-
         /* Don't hoist this memset since top-level geometries forces NumDescs == 1 assumption. */
         memset(geometry_infos, 0, sizeof(*geometry_infos) * desc->NumDescs);
-        if (omm_triangles_infos)
-            memset(omm_triangles_infos, 0, sizeof(*omm_triangles_infos) * desc->NumDescs);
+        if (geometry_data)
+            memset(geometry_data, 0, sizeof(*geometry_data) * desc->NumDescs);
         if (primitive_counts)
             memset(primitive_counts, 0, sizeof(*primitive_counts) * desc->NumDescs);
 
@@ -218,30 +354,14 @@ bool vkd3d_acceleration_structure_convert_inputs(struct d3d12_device *device,
             geometry_infos[i].flags = d3d12_geometry_flags_to_vk(geom_desc->Flags);
             RT_TRACE("  Flags = #%x\n", geom_desc->Flags);
 
-            switch (geom_desc->Type)
+            switch ((D3D12_VK_EXT_RAYTRACING_GEOMETRY_TYPE)geom_desc->Type)
             {
                 case D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES:
-                    /* Runtime validates this. */
-                    if (have_aabbs)
-                    {
-                        ERR("Cannot mix and match geometry types in a BLAS.\n");
-                        return false;
-                    }
-                    have_triangles = true;
-
                     vkd3d_acceleration_structure_convert_triangles(device,
                             &geom_desc->Triangles, &geometry_infos[i], &primitive_count);
                     break;
 
                 case D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS:
-                    /* Runtime validates this. */
-                    if (have_triangles)
-                    {
-                        ERR("Cannot mix and match geometry types in a BLAS.\n");
-                        return false;
-                    }
-                    have_aabbs = true;
-
                     geometry_infos[i].geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
                     aabbs = &geometry_infos[i].geometry.aabbs;
                     aabbs->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
@@ -252,14 +372,6 @@ bool vkd3d_acceleration_structure_convert_inputs(struct d3d12_device *device,
                     break;
 
                 case D3D12_RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES:
-                    /* Does the runtime validate this as well? */
-                    if (have_aabbs)
-                    {
-                        ERR("Cannot mix and match geometry types in a BLAS.\n");
-                        return false;
-                    }
-                    have_triangles = true;
-
                     if (!device->device_info.supports_opacity_micromap)
                     {
                         ERR("Opacity micromap is not supported.\n");
@@ -270,16 +382,49 @@ bool vkd3d_acceleration_structure_convert_inputs(struct d3d12_device *device,
                             geom_desc->OmmTriangles.pTriangles, &geometry_infos[i], &primitive_count);
 
                     if (!vkd3d_acceleration_structure_convert_opacity_micromap(device,
-                            geom_desc, &geometry_infos[i], &omm_triangles_infos[i]))
+                            geom_desc, &geometry_infos[i], &geometry_data[i].omm_triangles))
                     {
                         return false;
                     }
 
                     break;
 
+                case D3D12_VK_EXT_RAYTRACING_GEOMETRY_TYPE_SPHERES_NVAPI:
+                    if (!device->device_info.ray_tracing_linear_swept_spheres_features_nv.spheres)
+                    {
+                        ERR("Ray tracing spheres are not supported.\n");
+                        return false;
+                    }
+
+                    ext_geom_desc = (const D3D12_VK_EXT_RAYTRACING_GEOMETRY_DESC *)geom_desc;
+                    if (!vkd3d_acceleration_structure_convert_spheres(device, ext_geom_desc->Spheres,
+                            &geometry_infos[i], &geometry_data[i].spheres, &primitive_count))
+                        return false;
+                    break;
+
+                case D3D12_VK_EXT_RAYTRACING_GEOMETRY_TYPE_LSS_NVAPI:
+                    if (!device->device_info.ray_tracing_linear_swept_spheres_features_nv.linearSweptSpheres)
+                    {
+                        ERR("Ray tracing linear swept spheres are not supported.\n");
+                        return false;
+                    }
+
+                    ext_geom_desc = (const D3D12_VK_EXT_RAYTRACING_GEOMETRY_DESC *)geom_desc;
+                    if (!vkd3d_acceleration_structure_convert_lss(device, ext_geom_desc->LSS,
+                            &geometry_infos[i], &geometry_data[i].lss, &primitive_count))
+                        return false;
+                    break;
+
                 default:
                     FIXME("Unsupported geometry type %u.\n", geom_desc->Type);
                     return false;
+            }
+
+            /* OMM and ordinary triangles have the same Vulkan geometry type. */
+            if (i && geometry_infos[i].geometryType != geometry_infos[0].geometryType)
+            {
+                ERR("Cannot mix and match geometry types in a BLAS.\n");
+                return false;
             }
 
             if (primitive_counts)
@@ -301,7 +446,35 @@ bool vkd3d_acceleration_structure_convert_inputs(struct d3d12_device *device,
     return true;
 }
 
-static void vkd3d_acceleration_structure_end_barrier(struct d3d12_command_list *list)
+static void vkd3d_acceleration_structure_begin_query_barrier(struct d3d12_command_list *list, bool uav_incoming)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    VkDependencyInfo dep_info;
+    VkMemoryBarrier2 barrier;
+
+    /* We resolve the query in TRANSFER, but DXR expects UNORDERED_ACCESS. */
+    memset(&barrier, 0, sizeof(barrier));
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    /* The query accesses STRUCTURE_READ_BIT in BUILD_BIT stage. */
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+
+    /* If we're doing the query outside an RTAS build, we don't know which shader stage we might depend on
+     * and a UAV barrier would not have synchronized with COPY stage. */
+    if (uav_incoming)
+        barrier.srcStageMask |= vk_queue_shader_stages(list->device, list->vk_queue_flags);
+
+    memset(&dep_info, 0, sizeof(dep_info));
+    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep_info.memoryBarrierCount = 1;
+    dep_info.pMemoryBarriers = &barrier;
+
+    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+}
+
+static void vkd3d_acceleration_structure_end_query_barrier(struct d3d12_command_list *list)
 {
     /* We resolve the query in TRANSFER, but DXR expects UNORDERED_ACCESS. */
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
@@ -312,7 +485,9 @@ static void vkd3d_acceleration_structure_end_barrier(struct d3d12_command_list *
     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+    /* If there is a future UAV barrier, make sure it picks up transient sync from COPY stage. */
+    barrier.dstStageMask = vk_queue_shader_stages(list->device, list->vk_queue_flags);
 
     memset(&dep_info, 0, sizeof(dep_info));
     dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -325,9 +500,8 @@ static void vkd3d_acceleration_structure_end_barrier(struct d3d12_command_list *
 void vkd3d_acceleration_structure_write_postbuild_info(
         struct d3d12_command_list *list,
         const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *desc,
-        VkDeviceSize desc_offset,
         VkAccelerationStructureKHR vk_acceleration_structure,
-        VkDeviceAddress va,
+        VkDeviceAddress rtas_va,
         enum vkd3d_rtas_kind rtas_kind)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
@@ -349,7 +523,6 @@ void vkd3d_acceleration_structure_write_postbuild_info(
 
     vk_buffer = resource->vk_buffer;
     offset = desc->DestBuffer - resource->va;
-    offset += desc_offset;
 
     if (desc->InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE)
     {
@@ -410,13 +583,13 @@ void vkd3d_acceleration_structure_write_postbuild_info(
             if (VKD3D_CONFIG_FLAG_IS_SET(ZERO_FILL_BLP))
             {
                 FIXME("Do not know the state of VA #%"PRIx64" (%s) assuming non-TLAS\n",
-                        va, vkd3d_get_rtas_kind_string(rtas_kind));
+                        rtas_va, vkd3d_get_rtas_kind_string(rtas_kind));
                 is_tlas = false;
             }
             else
             {
                 FIXME("Do not know the state of VA #%"PRIx64" (%s) assuming TLAS\n",
-                        va, vkd3d_get_rtas_kind_string(rtas_kind));
+                        rtas_va, vkd3d_get_rtas_kind_string(rtas_kind));
                 is_tlas = true;
             }
         }
@@ -453,102 +626,67 @@ void vkd3d_acceleration_structure_write_postbuild_info(
     }
 }
 
-void vkd3d_acceleration_structure_emit_postbuild_info(
+static void vkd3d_acceleration_structure_emit_postbuild_info(
         struct d3d12_command_list *list,
         const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *desc,
-        uint32_t count,
-        const D3D12_GPU_VIRTUAL_ADDRESS *addresses)
+        const D3D12_GPU_VIRTUAL_ADDRESS rtas_va)
 {
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     VkAccelerationStructureKHR vk_acceleration_structure;
     enum vkd3d_rtas_kind rtas_kind;
-    VkDependencyInfo dep_info;
-    VkMemoryBarrier2 barrier;
-    VkDeviceSize stride;
-    uint32_t i;
 
-    /* We resolve the query in TRANSFER, but DXR expects UNORDERED_ACCESS. */
-    memset(&barrier, 0, sizeof(barrier));
-    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    vkd3d_va_map_try_read_rtas(&list->device->memory_allocator.va_map, list->device, rtas_va,
+            &vk_acceleration_structure, &rtas_kind);
 
-    memset(&dep_info, 0, sizeof(dep_info));
-    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dep_info.memoryBarrierCount = 1;
-    dep_info.pMemoryBarriers = &barrier;
-
-    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
-
-    stride = desc->InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION ?
-            2 * sizeof(uint64_t) : sizeof(uint64_t);
-
-    for (i = 0; i < count; i++)
+    if (vk_acceleration_structure == VK_NULL_HANDLE)
     {
-        vkd3d_va_map_try_read_rtas(&list->device->memory_allocator.va_map, list->device, addresses[i],
-                &vk_acceleration_structure, &rtas_kind);
-
-        if (vk_acceleration_structure == VK_NULL_HANDLE)
-        {
-            WARN("Emit postbuild placing unknown AS at #%" PRIx64 " future BLP queries may not be reliable.\n",
-                    addresses[i]);
-            rtas_kind = VKD3D_RTAS_KIND_UNKNOWN;
-            vk_acceleration_structure =
-                    vkd3d_va_map_place_acceleration_structure(&list->device->memory_allocator.va_map, list->device,
-                    addresses[i], rtas_kind);
-        }
-        if (vk_acceleration_structure == VK_NULL_HANDLE)
-        {
-            ERR("Invalid VA #%"PRIx64" for emit postbuild.\n", addresses[i]);
-            continue;
-        }
-
-        vkd3d_acceleration_structure_write_postbuild_info(list, desc, i * stride, vk_acceleration_structure,
-                addresses[i], rtas_kind);
+        WARN("Emit postbuild placing unknown AS at #%" PRIx64 " future BLP queries may not be reliable.\n", rtas_va);
+        rtas_kind = VKD3D_RTAS_KIND_UNKNOWN;
+        vk_acceleration_structure =
+                vkd3d_va_map_place_acceleration_structure(&list->device->memory_allocator.va_map, list->device,
+                rtas_va, rtas_kind);
     }
 
-    vkd3d_acceleration_structure_end_barrier(list);
+    if (vk_acceleration_structure == VK_NULL_HANDLE)
+    {
+        ERR("Invalid VA #%"PRIx64" for emit postbuild.\n", rtas_va);
+        return;
+    }
+
+    vkd3d_acceleration_structure_write_postbuild_info(list, desc, vk_acceleration_structure,
+            rtas_va, rtas_kind);
 }
 
-void vkd3d_acceleration_structure_emit_immediate_postbuild_info(
-        struct d3d12_command_list *list, uint32_t count,
-        const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *desc,
-        VkAccelerationStructureKHR vk_acceleration_structure,
-        VkDeviceAddress va,
-        enum vkd3d_rtas_kind rtas_kind)
+void vkd3d_acceleration_structure_flush_postbuild_batch(struct d3d12_command_list *list,
+        const struct vk_acceleration_structure_postbuild_info *infos, size_t count)
 {
-    /* In D3D12 we are supposed to be able to emit without an explicit barrier,
-     * but we need to emit them for Vulkan. */
+    bool has_incoming_uav = false;
+    size_t i;
 
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
-    VkDependencyInfo dep_info;
-    VkMemoryBarrier2 barrier;
-    uint32_t i;
+    for (i = 0; i < count && !has_incoming_uav; i++)
+        has_incoming_uav = infos[i].rtas_vk == VK_NULL_HANDLE;
 
-    memset(&barrier, 0, sizeof(barrier));
-    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-    /* The query accesses STRUCTURE_READ_BIT in BUILD_BIT stage. */
-    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COPY_BIT;
-    barrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-
-    /* Writing to the result buffer is supposed to happen in UNORDERED_ACCESS on DXR for
-     * some bizarre reason, so we have to satisfy a transfer barrier.
-     * Have to basically do a full stall to make this work ... */
-    memset(&dep_info, 0, sizeof(dep_info));
-    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dep_info.memoryBarrierCount = 1;
-    dep_info.pMemoryBarriers = &barrier;
-
-    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
-
-    /* Could optimize a bit by batching more aggressively, but no idea if it's going to help in practice. */
+    vkd3d_acceleration_structure_begin_query_barrier(list, has_incoming_uav);
     for (i = 0; i < count; i++)
-        vkd3d_acceleration_structure_write_postbuild_info(list, &desc[i], 0, vk_acceleration_structure, va, rtas_kind);
+    {
+        const struct vk_acceleration_structure_postbuild_info *info = &infos[i];
 
-    vkd3d_acceleration_structure_end_barrier(list);
+        if (info->rtas_vk == VK_NULL_HANDLE)
+        {
+            /* Generic query path. */
+            vkd3d_acceleration_structure_emit_postbuild_info(list, &info->desc, info->rtas_va);
+        }
+        else if (info->is_omm)
+        {
+            vkd3d_opacity_micromap_emit_immediate_postbuild_info(list, 1, &info->desc,
+                    info->rtas_va, info->rtas_vk);
+        }
+        else
+        {
+            vkd3d_acceleration_structure_write_postbuild_info(
+                    list, &info->desc, info->rtas_vk, info->rtas_va, info->rtas_kind);
+        }
+    }
+    vkd3d_acceleration_structure_end_query_barrier(list);
 }
 
 static bool convert_copy_mode(

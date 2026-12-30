@@ -438,12 +438,26 @@ static BOOL STDMETHODCALLTYPE d3d12_device_vkd3d_ext_SetCreatePipelineStateFlags
         D3D12_VK_EXT_PIPELINE_CREATION_STATE_FLAG pipeline_state_flags)
 {
     struct d3d12_device *device = d3d12_device_from_ID3D12DeviceExt(iface);
-    VKD3D_UNUSED VkPipelineCreateFlags ray_tracing_pipeline_create_flags;
-    bool enable_opacity_micromap;
+    VKD3D_UNUSED VkPipelineCreateFlags2 ray_tracing_pipeline_create_flags;
+    bool enable_opacity_micromap, enable_spheres, enable_lss;
 
     TRACE("iface %p, pipeline_state_flags %d.\n", iface, pipeline_state_flags);
 
     enable_opacity_micromap = (pipeline_state_flags & D3D12_VK_EXT_PIPELINE_CREATION_STATE_FLAGS_ENABLE_OMM_SUPPORT) != 0;
+    enable_spheres = (pipeline_state_flags & D3D12_VK_EXT_PIPELINE_CREATION_STATE_FLAGS_ENABLE_SPHERE_SUPPORT) != 0;
+    enable_lss = (pipeline_state_flags & D3D12_VK_EXT_PIPELINE_CREATION_STATE_FLAGS_ENABLE_LSS_SUPPORT) != 0;
+
+    if (enable_spheres && !device->device_info.ray_tracing_linear_swept_spheres_features_nv.spheres)
+    {
+        ERR("Ray tracing spheres primitive is not supported.\n");
+        return FALSE;
+    }
+
+    if (enable_lss && !device->device_info.ray_tracing_linear_swept_spheres_features_nv.linearSweptSpheres)
+    {
+        ERR("Ray tracing LSS primitive is not supported.\n");
+        return FALSE;
+    }
 
     if (enable_opacity_micromap)
     {
@@ -453,9 +467,9 @@ static BOOL STDMETHODCALLTYPE d3d12_device_vkd3d_ext_SetCreatePipelineStateFlags
             return FALSE;
         }
 
-        ray_tracing_pipeline_create_flags = vkd3d_atomic_uint32_or(&device->vendor_hacks.global_ray_tracing_pipeline_create_flags,
-                VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_KHR, vkd3d_memory_order_relaxed) |
-                VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_KHR;
+        ray_tracing_pipeline_create_flags = vkd3d_atomic_uint64_or(&device->vendor_hacks.global_ray_tracing_pipeline_create_flags,
+                VK_PIPELINE_CREATE_2_RAY_TRACING_OPACITY_MICROMAP_BIT_KHR, vkd3d_memory_order_relaxed) |
+                VK_PIPELINE_CREATE_2_RAY_TRACING_OPACITY_MICROMAP_BIT_KHR;
 
         /* Set force_ray_query_omm to true the first time ENABLE_OMM_SUPPORT is set.
          * This causes any RayQuery shader with SM < 6.9 to consult the OMM.
@@ -468,12 +482,25 @@ static BOOL STDMETHODCALLTYPE d3d12_device_vkd3d_ext_SetCreatePipelineStateFlags
     }
     else
     {
-        ray_tracing_pipeline_create_flags = vkd3d_atomic_uint32_and(&device->vendor_hacks.global_ray_tracing_pipeline_create_flags,
-                ~VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_KHR, vkd3d_memory_order_relaxed) &
-                ~VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_KHR;
+        ray_tracing_pipeline_create_flags = vkd3d_atomic_uint64_and(&device->vendor_hacks.global_ray_tracing_pipeline_create_flags,
+                ~VK_PIPELINE_CREATE_2_RAY_TRACING_OPACITY_MICROMAP_BIT_KHR, vkd3d_memory_order_relaxed) &
+                ~VK_PIPELINE_CREATE_2_RAY_TRACING_OPACITY_MICROMAP_BIT_KHR;
     }
 
-    TRACE("flags #%x.\n", ray_tracing_pipeline_create_flags);
+    if (enable_spheres || enable_lss)
+    {
+        ray_tracing_pipeline_create_flags = vkd3d_atomic_uint64_or(&device->vendor_hacks.global_ray_tracing_pipeline_create_flags,
+                VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_SPHERES_AND_LINEAR_SWEPT_SPHERES_BIT_NV, vkd3d_memory_order_relaxed) |
+                VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_SPHERES_AND_LINEAR_SWEPT_SPHERES_BIT_NV;
+    }
+    else
+    {
+        ray_tracing_pipeline_create_flags = vkd3d_atomic_uint64_and(&device->vendor_hacks.global_ray_tracing_pipeline_create_flags,
+                ~VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_SPHERES_AND_LINEAR_SWEPT_SPHERES_BIT_NV, vkd3d_memory_order_relaxed) &
+                ~VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_SPHERES_AND_LINEAR_SWEPT_SPHERES_BIT_NV;
+    }
+
+    TRACE("flags %#"PRIx64".\n", ray_tracing_pipeline_create_flags);
 
     return TRUE;
 }
@@ -696,11 +723,17 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_vkd3d_ext_SetAGSUAVSlot(d3d12_devi
 static BOOL STDMETHODCALLTYPE d3d12_device_vkd3d_ext_IsNvShaderExtnOpCodeSupported(d3d12_device_vkd3d_ext_iface *iface,
         UINT32 op_code)
 {
+    const VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV *lss_features;
+    const VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV *ser_features;
     struct d3d12_device *device = d3d12_device_from_ID3D12DeviceExt(iface);
+
     TRACE("iface %p, op_code %"PRIu32".\n", iface, op_code);
 
     if (!device->vendor_hacks.nv_shader.initialized)
         return FALSE;
+
+    ser_features = &device->device_info.ray_tracing_invocation_reorder_features_nv;
+    lss_features = &device->device_info.ray_tracing_linear_swept_spheres_features_nv;
 
     switch (op_code)
     {
@@ -723,7 +756,43 @@ static BOOL STDMETHODCALLTYPE d3d12_device_vkd3d_ext_IsNvShaderExtnOpCodeSupport
         case NV_EXTN_OP_HIT_OBJECT_IS_HIT:
         case NV_EXTN_OP_HIT_OBJECT_IS_NOP:
         case NV_EXTN_OP_HIT_OBJECT_MAKE_NOP:
-            return device->device_info.ray_tracing_invocation_reorder_features_nv.rayTracingInvocationReorder ? TRUE : FALSE;
+            return ser_features->rayTracingInvocationReorder ? TRUE : FALSE;
+
+        case NV_EXTN_OP_RT_TRIANGLE_OBJECT_POSITIONS:
+        case NV_EXTN_OP_RT_CANDIDATE_TRIANGLE_OBJECT_POSITIONS:
+        case NV_EXTN_OP_RT_COMMITTED_TRIANGLE_OBJECT_POSITIONS:
+            return device->device_info.ray_tracing_position_fetch_features.rayTracingPositionFetch ? TRUE : FALSE;
+
+        case NV_EXTN_OP_RT_SPHERE_OBJECT_POSITION_AND_RADIUS:
+        case NV_EXTN_OP_RT_CANDIDATE_SPHERE_OBJECT_POSITION_AND_RADIUS:
+        case NV_EXTN_OP_RT_COMMITTED_SPHERE_OBJECT_POSITION_AND_RADIUS:
+        case NV_EXTN_OP_RT_IS_SPHERE_HIT:
+        case NV_EXTN_OP_RT_CANDIDATE_IS_NONOPAQUE_SPHERE:
+        case NV_EXTN_OP_RT_COMMITTED_IS_SPHERE:
+            return lss_features->spheres ? TRUE : FALSE;
+
+        case NV_EXTN_OP_RT_LSS_OBJECT_POSITIONS_AND_RADII:
+        case NV_EXTN_OP_RT_CANDIDATE_LSS_OBJECT_POSITIONS_AND_RADII:
+        case NV_EXTN_OP_RT_COMMITTED_LSS_OBJECT_POSITIONS_AND_RADII:
+        case NV_EXTN_OP_RT_IS_LSS_HIT:
+        case NV_EXTN_OP_RT_CANDIDATE_IS_NONOPAQUE_LSS:
+        case NV_EXTN_OP_RT_COMMITTED_IS_LSS:
+        case NV_EXTN_OP_RT_CANDIDATE_LSS_HIT_PARAMETER:
+        case NV_EXTN_OP_RT_COMMITTED_LSS_HIT_PARAMETER:
+            return lss_features->linearSweptSpheres ? TRUE : FALSE;
+
+        case NV_EXTN_OP_HIT_OBJECT_GET_SPHERE_OBJECT_POSITION_AND_RADIUS:
+        case NV_EXTN_OP_HIT_OBJECT_IS_SPHERE_HIT:
+            return lss_features->spheres && ser_features->rayTracingInvocationReorder ? TRUE : FALSE;
+
+        case NV_EXTN_OP_HIT_OBJECT_GET_LSS_OBJECT_POSITIONS_AND_RADII:
+        case NV_EXTN_OP_HIT_OBJECT_IS_LSS_HIT:
+            return lss_features->linearSweptSpheres && ser_features->rayTracingInvocationReorder ? TRUE : FALSE;
+
+        case NV_EXTN_OP_RT_CANDIDATE_BUILTIN_PRIMITIVE_RAY_T:
+        case NV_EXTN_OP_RT_COMMIT_NONOPAQUE_BUILTIN_PRIMITIVE_HIT:
+            return lss_features->spheres || lss_features->linearSweptSpheres ? TRUE : FALSE;
+
         default:
             return FALSE;
     }
@@ -1179,6 +1248,70 @@ CONST_VTBL struct ID3D12DXVKInteropDevice3Vtbl d3d12_dxvk_interop_device_vtbl =
     d3d12_dxvk_interop_device_GetVulkanHeapInfo,
 };
 
+void d3d12_device_notify_vk_swapchain_creation(struct d3d12_device *device, struct dxgi_vk_swap_chain *chain)
+{
+    if (!device->vk_info.NV_low_latency2)
+        return;
+
+    spinlock_acquire(&device->low_latency_swapchain_spinlock);
+
+    if (device->swapchain_info.low_latency_swapchain && device->swapchain_info.low_latency_swapchain != chain)
+    {
+        /* Hard evidence of multiple swapchains being in flight. */
+        dxgi_vk_swap_chain_set_latency_sleep_mode(chain, false, false, 0);
+        dxgi_vk_swap_chain_decref(device->swapchain_info.low_latency_swapchain);
+        WARN("Multiple swapchains are in-flight. LL2 will be disabled until the situation stabilizes.\n");
+        device->swapchain_info.low_latency_swapchain = NULL;
+    }
+
+    spinlock_release(&device->low_latency_swapchain_spinlock);
+}
+
+void d3d12_device_register_low_latency_swapchain(struct d3d12_device *device, struct dxgi_vk_swap_chain *chain)
+{
+    if (!device->vk_info.NV_low_latency2)
+        return;
+
+    spinlock_acquire(&device->low_latency_swapchain_spinlock);
+
+    device->swapchain_info.dxgi_swapchain_count++;
+
+    if (device->swapchain_info.dxgi_swapchain_count == 1 && !device->swapchain_info.low_latency_swapchain)
+    {
+        dxgi_vk_swap_chain_incref(chain);
+        device->swapchain_info.low_latency_swapchain = chain;
+        dxgi_vk_swap_chain_set_latency_sleep_mode(chain, device->swapchain_info.mode,
+                device->swapchain_info.boost, device->swapchain_info.minimum_us);
+    }
+
+    /* Defer the demotion of the existing low-latency swapchain.
+     * Supposedly, there are applications that create a second swapchain, but never actually present anything to it
+     * before destroying it.
+     * It will never create a Vulkan swapchain and will not conflict with LL2.
+     * We can defer the demotion until we have evidence later. */
+
+    spinlock_release(&device->low_latency_swapchain_spinlock);
+}
+
+void d3d12_device_remove_low_latency_swapchain(struct d3d12_device *device, struct dxgi_vk_swap_chain *chain)
+{
+    if (!device->vk_info.NV_low_latency2)
+        return;
+
+    spinlock_acquire(&device->low_latency_swapchain_spinlock);
+
+    assert(device->swapchain_info.dxgi_swapchain_count);
+    device->swapchain_info.dxgi_swapchain_count--;
+
+    if (device->swapchain_info.low_latency_swapchain == chain)
+    {
+        dxgi_vk_swap_chain_decref(chain);
+        device->swapchain_info.low_latency_swapchain = NULL;
+    }
+
+    spinlock_release(&device->low_latency_swapchain_spinlock);
+}
+
 static inline struct d3d12_device *d3d12_device_from_ID3DLowLatencyDevice(d3d_low_latency_device_iface *iface)
 {
     return CONTAINING_RECORD(iface, struct d3d12_device, ID3DLowLatencyDevice_iface);
@@ -1274,7 +1407,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_low_latency_device_SetLatencyMarker(d3d_l
     struct dxgi_vk_swap_chain *low_latency_swapchain;
     VkLatencyMarkerNV vk_marker;
     struct d3d12_device *device;
-    uint64_t internal_frame_id;
 
     device = d3d12_device_from_ID3DLowLatencyDevice(iface);
     vk_marker = (VkLatencyMarkerNV)markerType;
@@ -1288,30 +1420,35 @@ static HRESULT STDMETHODCALLTYPE d3d12_low_latency_device_SetLatencyMarker(d3d_l
         return S_OK;
     }
 
-    /* Skip ahead. If application does not set frame counter, we'll still internally increment over time to fill in the gap.
-     * If application starts to use the frame IDs appropriately again, we'll catch up almost instantly,
-     * where low_latency_frame_id should overtake internal present ID counter.
-     * Frame marker needs to be device level monotonic. */
-    internal_frame_id = frameID;
-
     switch (vk_marker)
     {
-        case VK_LATENCY_MARKER_RENDERSUBMIT_START_NV:
-            if (internal_frame_id < device->frame_markers.render)
-            {
-                WARN("RENDERSUBMIT_START_NV is non-monotonic %"PRIu64" < %"PRIu64".\n",
-                        internal_frame_id, device->frame_markers.render);
-            }
-            device->frame_markers.render = internal_frame_id;
+        case VK_LATENCY_MARKER_SIMULATION_START_NV:
+        {
+            struct vkd3d_device_frame_markers *markers = &device->frame_markers;
+            spinlock_acquire(&device->low_latency_swapchain_spinlock);
+            markers->recent_sim_starts[markers->recent_sim_starts_index] = frameID;
+            markers->recent_sim_starts_index = (markers->recent_sim_starts_index + 1) % VKD3D_RECENT_SIM_STARTS_COUNT;
+            spinlock_release(&device->low_latency_swapchain_spinlock);
+            break;
+        }
+        case VK_LATENCY_MARKER_PRESENT_END_NV:
+            spinlock_acquire(&device->low_latency_swapchain_spinlock);
+            device->frame_markers.present_end = frameID;
+            device->frame_markers.new_frame = true;
+            spinlock_release(&device->low_latency_swapchain_spinlock);
             break;
         case VK_LATENCY_MARKER_PRESENT_START_NV:
-            if (internal_frame_id < device->frame_markers.present)
+            if (frameID < device->frame_markers.present)
             {
                 WARN("PRESENT_START_NV is non-monotonic %"PRIu64" < %"PRIu64".\n",
-                        internal_frame_id, device->frame_markers.present);
+                        frameID, device->frame_markers.present);
             }
             vkd3d_atomic_uint64_store_explicit(
-                    &device->frame_markers.present, internal_frame_id, vkd3d_memory_order_release);
+                    &device->frame_markers.present, frameID, vkd3d_memory_order_release);
+            break;
+        case VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_START_NV:
+            vkd3d_atomic_uint64_store_explicit(
+                    &device->frame_markers.out_of_band_render, frameID, vkd3d_memory_order_release);
             break;
         default:
             break;
@@ -1324,7 +1461,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_low_latency_device_SetLatencyMarker(d3d_l
 
     if (low_latency_swapchain)
     {
-        dxgi_vk_swap_chain_set_latency_marker(low_latency_swapchain, internal_frame_id, vk_marker, true);
+        dxgi_vk_swap_chain_set_latency_marker(low_latency_swapchain, frameID, vk_marker, true);
         dxgi_vk_swap_chain_decref(low_latency_swapchain);
     }
 

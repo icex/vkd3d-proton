@@ -166,23 +166,63 @@ static inline VkDeviceSize adjust_sparse_buffer_size(VkDeviceSize size)
     return size;
 }
 
+VkBufferUsageFlags2 vkd3d_device_get_buffer_usage(struct d3d12_device *device, const D3D12_HEAP_PROPERTIES *heap_properties)
+{
+    VkBufferUsageFlags2 usage = VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT
+            | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT
+            | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT
+            | VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT
+            | VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT
+            | VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT
+            | VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT
+            | VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT
+            | VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT
+            | VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT;
+
+    if (device->device_info.conditional_rendering_features.conditionalRendering)
+        usage |= VK_BUFFER_USAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
+
+    if (device->device_info.xfb_features.transformFeedback)
+    {
+        usage |= VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT
+                | VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
+    }
+
+    if (d3d12_device_supports_ray_tracing_tier_1_0(device))
+    {
+        /* Allows us to place GENERIC acceleration structures on top of VkBuffers.
+         * This should only be allowed on non-host visible heaps. UPLOAD / READBACK is banned
+         * because of resource state rules, but CUSTOM might be allowed, needs to be verified. */
+        if (!heap_properties || heap_properties->Type == D3D12_HEAP_TYPE_DEFAULT || !is_cpu_accessible_heap(heap_properties))
+            usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+        /* This is always allowed. Used for vertex/index buffer inputs to RTAS build. */
+        usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                 VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR;
+    }
+
+    return usage;
+}
+
 HRESULT vkd3d_create_buffer(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
         const D3D12_RESOURCE_DESC1 *desc, const char *tag, VkBuffer *vk_buffer)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkBufferDeviceAddressAlignmentAllocateInfoVALVE alignment_info;
     VkExternalMemoryBufferCreateInfo external_info;
     const bool sparse_resource = !heap_properties;
+    VkBufferUsageFlags2CreateInfo buffer_usage;
     VkBufferCreateInfo buffer_info;
-    D3D12_HEAP_TYPE heap_type;
     VkResult vr;
 
-    heap_type = heap_properties ? heap_properties->Type : D3D12_HEAP_TYPE_DEFAULT;
+    memset(&buffer_usage, 0, sizeof(buffer_usage));
+    buffer_usage.sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO;
+    buffer_usage.usage = vkd3d_device_get_buffer_usage(device, heap_properties);
 
+    memset(&buffer_info, 0, sizeof(buffer_info));
     buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    buffer_info.pNext = NULL;
-    buffer_info.flags = 0;
     buffer_info.size = desc->Width;
+    vk_prepend_struct(&buffer_info, &buffer_usage);
 
     /* This is only used by OpenExistingHeapFrom*,
      * and external host memory is the only way for us to do CROSS_ADAPTER. */
@@ -191,7 +231,7 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
         external_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
         external_info.pNext = NULL;
         external_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-        buffer_info.pNext = &external_info;
+        vk_prepend_struct(&buffer_info, &external_info);
     }
 
     if (sparse_resource)
@@ -200,47 +240,15 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
                 VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
                 VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
         buffer_info.size = adjust_sparse_buffer_size(buffer_info.size);
+
+        if (device->device_info.buffer_device_address_allocation_alignment_features.bufferDeviceAddressAllocationAlignment)
+        {
+            alignment_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE;
+            alignment_info.pNext = NULL;
+            alignment_info.alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+            vk_prepend_struct(&buffer_info, &alignment_info);
+        }
     }
-
-    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-            | VK_BUFFER_USAGE_TRANSFER_DST_BIT
-            | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
-            | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-            | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
-            | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT
-            | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-            | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
-            | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
-
-    if (device->vk_info.EXT_conditional_rendering)
-        buffer_info.usage |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
-
-    if (device->vk_info.EXT_transform_feedback)
-    {
-        buffer_info.usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT
-                | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
-    }
-
-    if (d3d12_device_supports_ray_tracing_tier_1_0(device))
-    {
-        /* Allows us to place GENERIC acceleration structures on top of VkBuffers.
-         * This should only be allowed on non-host visible heaps. UPLOAD / READBACK is banned
-         * because of resource state rules, but CUSTOM might be allowed, needs to be verified. */
-        if (heap_type == D3D12_HEAP_TYPE_DEFAULT || !is_cpu_accessible_heap(heap_properties))
-            buffer_info.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
-        /* This is always allowed. Used for vertex/index buffer inputs to RTAS build. */
-        buffer_info.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
-                VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR;
-    }
-
-    if (heap_type == D3D12_HEAP_TYPE_UPLOAD)
-        buffer_info.usage &= ~VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    else if (heap_type == D3D12_HEAP_TYPE_READBACK)
-    {
-        buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    }
-
-    buffer_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
     /* Buffers always have properties of D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS. */
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
@@ -626,6 +634,12 @@ static bool vkd3d_format_needs_extended_usage(const struct vkd3d_format *format,
         required_flags |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
 
     return (supported_flags & required_flags) != required_flags;
+}
+
+static bool vkd3d_format_needs_compute_copies(const struct vkd3d_format *format)
+{
+    /* Enable compute shader path for D24 copies that require data conversion */
+    return (format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) && format->is_emulated;
 }
 
 struct vkd3d_image_create_info
@@ -1022,14 +1036,14 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
         {
             image_info->queueFamilyIndexCount = device->concurrent_queue_family_buffer_count;
             image_info->pQueueFamilyIndices = device->concurrent_queue_family_indices_buffer;
-            if (resource)
+            if (resource && !vkd3d_format_needs_compute_copies(format))
                 resource->flags |= VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE;
         }
         else
         {
             image_info->queueFamilyIndexCount = device->concurrent_queue_family_image_count;
             image_info->pQueueFamilyIndices = device->concurrent_queue_family_indices_image;
-            if (resource && device->concurrent_transfer_queue)
+            if (resource && device->concurrent_transfer_queue && !vkd3d_format_needs_compute_copies(format))
                 resource->flags |= VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE;
         }
     }
@@ -1039,7 +1053,7 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
         image_info->queueFamilyIndexCount = 0;
         image_info->pQueueFamilyIndices = NULL;
 
-        if (resource)
+        if (resource && !vkd3d_format_needs_compute_copies(format))
             resource->flags |= VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE;
     }
 
@@ -1143,7 +1157,7 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
         if ((desc->Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT) && d3d12_resource_supports_small_resource_alignment(desc, format))
             candidate_alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
 
-        if (desc->Alignment)
+        if (desc->Alignment && !(desc->Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT))
             candidate_alignment = desc->Alignment;
 
         if (VKD3D_CONFIG_FLAG_IS_SET(PLACED_TEXTURE_ALIASING) &&
@@ -1293,7 +1307,10 @@ HRESULT vkd3d_get_image_allocation_info(struct d3d12_device *device,
     /* Do not report alignments greater than DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
      * since that might confuse apps. Instead, pad the allocation so that we can
      * align the image ourselves. */
-    target_alignment = desc->Alignment ? desc->Alignment : d3d12_resource_desc_default_alignment(desc);
+    target_alignment = d3d12_resource_desc_default_alignment(desc);
+
+    if (desc->Alignment && !(desc->Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT))
+        target_alignment = desc->Alignment;
 
     /* Tight alignment enforces small alignment for eligible resources */
     if ((desc->Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT) &&
@@ -2111,6 +2128,10 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
             block_extent.width = 256;
             block_extent.height = 256;
         }
+        block_extent.depth = 1;
+
+        vk_info->formatProperties.imageGranularity = block_extent;
+        vk_info->formatProperties.aspectMask = format->vk_aspect_mask;
 
         tile_shape->WidthInTexels = block_extent.width;
         tile_shape->HeightInTexels = block_extent.height;
@@ -2312,9 +2333,7 @@ static void d3d12_device_add_queue_timeline_deferred_decref(struct d3d12_device 
         {
             vk_queue = queue_family->queues[i];
 
-            pthread_mutex_lock(&vk_queue->fence_mutex);
-            last_observed = vk_queue->cpu_observed_timeline_value;
-            pthread_mutex_unlock(&vk_queue->fence_mutex);
+            last_observed = vkd3d_atomic_uint64_load_explicit(&vk_queue->cpu_observed_timeline_value, vkd3d_memory_order_acquire);
 
             pthread_mutex_lock(&vk_queue->command_queue_mutex);
             for (j = 0; j < vk_queue->command_queue_count; j++)
@@ -2329,6 +2348,7 @@ static void d3d12_device_add_queue_timeline_deferred_decref(struct d3d12_device 
 
                 /* Most queues will likely be idle. In this case it's pointless to queue up a waiter. */
                 pthread_mutex_lock(&queue->queue_lock);
+
                 if (idle_queue)
                     idle_queue = queue->last_submission_timeline_value <= last_observed;
 
@@ -2492,67 +2512,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_GetDevice(d3d12_resource_iface *
     return d3d12_device_query_interface(resource->device, iid, device);
 }
 
-static bool d3d12_resource_get_mapped_memory_range(struct d3d12_resource *resource,
-        UINT subresource, const D3D12_RANGE *range, VkMappedMemoryRange *vk_mapped_range)
-{
-    const struct d3d12_device *device = resource->device;
-
-    if (range && range->End <= range->Begin)
-        return false;
-
-    if (device->memory_properties.memoryTypes[resource->mem.device_allocation.vk_memory_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-        return false;
-
-    vk_mapped_range->sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-    vk_mapped_range->pNext = NULL;
-    vk_mapped_range->memory = resource->mem.device_allocation.vk_memory;
-
-    if (resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-    {
-        vk_mapped_range->offset = resource->mem.offset;
-        vk_mapped_range->size = resource->desc.Width;
-    }
-    else
-    {
-        FIXME("Not implemented for textures.\n");
-        return false;
-    }
-
-    if (range)
-    {
-        vk_mapped_range->offset += range->Begin;
-        vk_mapped_range->size = range->End - range->Begin;
-    }
-
-    vkd3d_mapped_memory_range_align(device, vk_mapped_range, resource->mem.device_allocation.size);
-
-    return true;
-}
-
-static void d3d12_resource_invalidate_range(struct d3d12_resource *resource,
-        UINT subresource, const D3D12_RANGE *read_range)
-{
-    const struct vkd3d_vk_device_procs *vk_procs = &resource->device->vk_procs;
-    VkMappedMemoryRange mapped_range;
-
-    if (!d3d12_resource_get_mapped_memory_range(resource, subresource, read_range, &mapped_range))
-        return;
-
-    VK_CALL(vkInvalidateMappedMemoryRanges(resource->device->vk_device, 1, &mapped_range));
-}
-
-static void d3d12_resource_flush_range(struct d3d12_resource *resource,
-        UINT subresource, const D3D12_RANGE *written_range)
-{
-    const struct vkd3d_vk_device_procs *vk_procs = &resource->device->vk_procs;
-    VkMappedMemoryRange mapped_range;
-
-    if (!d3d12_resource_get_mapped_memory_range(resource, subresource, written_range, &mapped_range))
-        return;
-
-    VK_CALL(vkFlushMappedMemoryRanges(resource->device->vk_device, 1, &mapped_range));
-}
-
 static void d3d12_resource_get_map_ptr(struct d3d12_resource *resource, void **data)
 {
     assert(resource->mem.cpu_address);
@@ -2610,7 +2569,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_Map(d3d12_resource_iface *iface,
         TRACE("Returning pointer %p.\n", *data);
     }
 
-    d3d12_resource_invalidate_range(resource, sub_resource, read_range);
     return S_OK;
 }
 
@@ -2629,8 +2587,6 @@ static void STDMETHODCALLTYPE d3d12_resource_Unmap(d3d12_resource_iface *iface, 
         WARN("Sub-resource index %u is out of range (%u sub-resources).\n", sub_resource, sub_resource_count);
         return;
     }
-
-    d3d12_resource_flush_range(resource, sub_resource, written_range);
 }
 
 static D3D12_RESOURCE_DESC * STDMETHODCALLTYPE d3d12_resource_GetDesc(d3d12_resource_iface *iface,
@@ -2657,7 +2613,7 @@ static D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE d3d12_resource_GetGPUVirtualA
 {
     struct d3d12_resource *resource = impl_from_ID3D12Resource2(iface);
 
-    TRACE("iface %p.\n", iface);
+    TRACE("iface %p, va #%"PRIx64"\n", iface, resource->res.va);
 
     return resource->res.va;
 }
@@ -2669,8 +2625,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_WriteToSubresource(d3d12_resourc
     struct d3d12_resource *resource = impl_from_ID3D12Resource2(iface);
     struct vkd3d_subresource_layout *subresource_layout;
     struct d3d12_device *device = resource->device;
-    const struct vkd3d_vk_device_procs *vk_procs;
-    VkMappedMemoryRange mapped_range = { 0 };
     struct vkd3d_format_footprint footprint;
     const struct vkd3d_format *format;
     uint32_t plane_idx;
@@ -2678,8 +2632,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_WriteToSubresource(d3d12_resourc
     VkOffset3D offset;
     uint8_t *dst_data;
     D3D12_BOX box;
-
-    vk_procs = &device->vk_procs;
 
     TRACE("iface %p, src_data %p, src_row_pitch %u, src_slice_pitch %u, "
             "dst_sub_resource %u, dst_box %s.\n",
@@ -2744,14 +2696,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_WriteToSubresource(d3d12_resourc
     vkd3d_format_copy_data(format, src_data, src_row_pitch, src_slice_pitch, dst_data,
             subresource_layout->row_pitch, subresource_layout->depth_pitch, extent.width, extent.height, extent.depth);
 
-    mapped_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-    mapped_range.memory = resource->mem.device_allocation.vk_memory;
-    mapped_range.offset = resource->mem.offset + subresource_layout->offset;
-    mapped_range.size = (extent.depth - 1) * subresource_layout->depth_pitch +
-      extent.height * subresource_layout->row_pitch;
-    vkd3d_mapped_memory_range_align(device, &mapped_range, resource->mem.device_allocation.size);
-    VK_CALL(vkFlushMappedMemoryRanges(device->vk_device, 1, &mapped_range));
-
     return vkd3d_memory_transfer_queue_write_subresource(&device->memory_transfers,
             resource, dst_sub_resource, offset, extent);
 }
@@ -2761,17 +2705,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_ReadFromSubresource(d3d12_resour
         UINT src_sub_resource, const D3D12_BOX *src_box)
 {
     struct d3d12_resource *resource = impl_from_ID3D12Resource2(iface);
-    struct d3d12_device *device = resource->device;
     struct vkd3d_subresource_layout *subresource_layout;
-    const struct vkd3d_vk_device_procs *vk_procs;
-    VkMappedMemoryRange mapped_range = { 0 };
     struct vkd3d_format_footprint footprint;
     const struct vkd3d_format *format;
     uint32_t plane_idx;
     uint8_t *src_data;
     D3D12_BOX box;
-
-    vk_procs = &device->vk_procs;
 
     TRACE("iface %p, dst_data %p, dst_row_pitch %u, dst_slice_pitch %u, "
             "src_sub_resource %u, src_box %s.\n",
@@ -2824,14 +2763,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_ReadFromSubresource(d3d12_resour
 
     src_data += subresource_layout->offset + vkd3d_format_get_data_offset(format,
             subresource_layout->row_pitch, subresource_layout->depth_pitch, src_box->left, src_box->top, src_box->front);
-
-    mapped_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-    mapped_range.memory = resource->mem.device_allocation.vk_memory;
-    mapped_range.offset = resource->mem.offset + subresource_layout->offset;
-    mapped_range.size = (src_box->back - src_box->front - 1) * subresource_layout->depth_pitch +
-      (src_box->bottom - src_box->top) * subresource_layout->row_pitch;
-    vkd3d_mapped_memory_range_align(device, &mapped_range, resource->mem.device_allocation.size);
-    VK_CALL(vkInvalidateMappedMemoryRanges(device->vk_device, 1, &mapped_range));
 
     vkd3d_format_copy_data(format, src_data, subresource_layout->row_pitch,
             subresource_layout->depth_pitch, dst_data, dst_row_pitch, dst_slice_pitch,
@@ -3070,31 +3001,71 @@ static bool d3d12_resource_supports_small_resource_alignment(const D3D12_RESOURC
     return estimated_size <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 }
 
+static bool d3d12_resource_validate_buffer_alignment(const D3D12_RESOURCE_DESC1 *desc)
+{
+    if (!desc->Alignment)
+        return true;
+
+    if (desc->Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT)
+    {
+        /* Any power-of-two alignment between 8 and 256 is allowed here */
+        if ((desc->Alignment & (desc->Alignment - 1u)) || desc->Alignment < 8u || desc->Alignment > 256u)
+        {
+            WARN("Invalid tight alignment %"PRIu64" for buffer resource.\n", desc->Alignment);
+            return false;
+        }
+    }
+    else if (desc->Alignment != 0 && desc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
+    {
+        WARN("Invalid alignment %"PRIu64" for buffer resource.\n", desc->Alignment);
+        return false;
+    }
+
+    return true;
+}
+
 static bool d3d12_resource_validate_texture_alignment(const D3D12_RESOURCE_DESC1 *desc,
         const struct vkd3d_format *format)
 {
     if (!desc->Alignment)
         return true;
 
-    if (desc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
-            && desc->Alignment != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT
-            && (desc->SampleDesc.Count == 1 || desc->Alignment != D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT))
+    if (desc->Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT)
     {
-        WARN("Invalid resource alignment %#"PRIx64".\n", desc->Alignment);
-        return false;
-    }
+        UINT64 max_alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 
-    if ((desc->Alignment < D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) &&
-            !d3d12_resource_supports_small_resource_alignment(desc, format))
+        if (d3d12_resource_supports_small_resource_alignment(desc, format) && desc->SampleDesc.Count == 1)
+            max_alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+        else if (desc->SampleDesc.Count > 1)
+            max_alignment = D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT;
+
+        if ((desc->Alignment & (desc->Alignment - 1u)) || desc->Alignment < 8u || desc->Alignment > max_alignment)
+        {
+            WARN("Invalid tight resource alignment %#"PRIx64".\n", desc->Alignment);
+            return false;
+        }
+    }
+    else
     {
-        WARN("Invalid resource alignment %#"PRIx64" (required %#x).\n",
-                desc->Alignment, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
-        return false;
+        if (desc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT &&
+            desc->Alignment != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
+            (desc->SampleDesc.Count == 1 || desc->Alignment != D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT))
+        {
+            WARN("Invalid resource alignment %#"PRIx64".\n", desc->Alignment);
+            return false;
+        }
+
+        if ((desc->Alignment < D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) &&
+                !d3d12_resource_supports_small_resource_alignment(desc, format))
+        {
+            WARN("Invalid resource alignment %#"PRIx64" (required %#x).\n",
+                    desc->Alignment, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+            return false;
+        }
     }
 
     /* The size check for MSAA textures with D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT is probably
      * not important. The 4MB requirement is no longer universal and Vulkan has no such requirement. */
-
     return true;
 }
 
@@ -3136,12 +3107,6 @@ static HRESULT d3d12_resource_validate_usage(const D3D12_RESOURCE_DESC1 *desc,
         required_image_flags |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
     if (!(desc->Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) || desc->SampleDesc.Count > 1)
         required_image_flags |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-
-    if ((desc->Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT) && desc->Alignment)
-    {
-        WARN("Tight alignment and explicit alignment set simultaneously.\n");
-        return E_INVALIDARG;
-    }
 
     if (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
     {
@@ -3293,12 +3258,8 @@ HRESULT d3d12_resource_validate_desc(const D3D12_RESOURCE_DESC1 *desc,
                 return E_INVALIDARG;
             }
 
-            if (desc->Alignment != 0 && desc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
-            {
-                WARN("Invalid alignment %"PRIu64" for buffer resource. Must be 0 or D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT.\n",
-                        desc->Alignment);
+            if (!d3d12_resource_validate_buffer_alignment(desc))
                 return E_INVALIDARG;
-            }
 
             if (desc->Format != DXGI_FORMAT_UNKNOWN || desc->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR
                     || desc->Height != 1 || desc->DepthOrArraySize != 1
@@ -4133,9 +4094,7 @@ static UINT64 d3d12_resource_determine_alignment(struct d3d12_device *device, co
     D3D12_RESOURCE_ALLOCATION_INFO allocation_info;
     HRESULT hr;
 
-    if (desc->Alignment)
-        return desc->Alignment;
-
+    /* The explicit alignment is ignored entirely here */
     if (desc->Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT)
     {
         if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
@@ -4146,6 +4105,9 @@ static UINT64 d3d12_resource_determine_alignment(struct d3d12_device *device, co
         else
             ERR("Failed to query image alignment, hr %#x.\n", (int)hr);
     }
+
+    if (desc->Alignment)
+        return desc->Alignment;
 
     if (desc->Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE ||
             desc->Layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
@@ -4202,6 +4164,11 @@ static HRESULT d3d12_resource_create(struct d3d12_device *device, uint32_t flags
     object->flags = flags;
     object->format = vkd3d_format_from_d3d12_resource_desc(device, desc, 0);
     object->res.cookie = vkd3d_allocate_cookie();
+
+    /* Tight alignment requires placed resource offsets to be aligned
+     * to the explicit alignment, but does not alter the description */
+    object->placed_alignment = max(desc->Alignment, object->desc.Alignment);
+
     spinlock_init(&object->priority.spinlock);
     object->priority.allows_dynamic_residency = false;
     object->priority.d3d12priority = D3D12_RESIDENCY_PRIORITY_NORMAL;
@@ -4233,21 +4200,22 @@ static HRESULT d3d12_resource_create(struct d3d12_device *device, uint32_t flags
             FIXME_ONCE("ReadFromSubresource may be buggy on host-visible images with ALLOW_SIMULTANEOUS_ACCESS | ALLOW_UNORDERED_ACCESS.\n");
     }
 
-    if ((flags & VKD3D_RESOURCE_COMMITTED) &&
-        device->device_info.memory_priority_features.memoryPriority &&
-        (desc->Flags & high_priority_resource_flags))
+    if ((flags & VKD3D_RESOURCE_COMMITTED) && device->device_info.memory_priority_features.memoryPriority)
     {
-        size_t resource_size = d3d12_resource_is_texture(object) ?
-            vkd3d_compute_resource_layouts_from_desc(device, &object->desc, NULL) :
-            object->desc.Width;
-        uint32_t adjust = vkd3d_get_priority_adjust(resource_size);
-
-        object->priority.d3d12priority = D3D12_RESIDENCY_PRIORITY_HIGH | adjust;
-
-        if (device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory)
+        if (desc->Flags & high_priority_resource_flags)
         {
-            if (object->heap_flags & D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT)
-                object->priority.residency_count = 0;
+            size_t resource_size = d3d12_resource_is_texture(object) ?
+                vkd3d_compute_resource_layouts_from_desc(device, &object->desc, NULL) :
+                object->desc.Width;
+            uint32_t adjust = vkd3d_get_priority_adjust(resource_size);
+
+            object->priority.d3d12priority = D3D12_RESIDENCY_PRIORITY_HIGH | adjust;
+        }
+
+        if (device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory &&
+            (object->heap_flags & D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT))
+        {
+            object->priority.residency_count = 0;
         }
     }
 
@@ -4639,6 +4607,14 @@ HRESULT d3d12_resource_create_placed(struct d3d12_device *device, const D3D12_RE
     {
         WARN("Resource alignment is %"PRIu64", but heap alignment is %"PRIu64". This is not allowed.\n",
                 object->desc.Alignment, heap->desc.Alignment);
+        hr = E_INVALIDARG;
+        goto fail;
+    }
+
+    if (heap_offset & (object->placed_alignment - 1u))
+    {
+        WARN("Heap offset %#"PRIx64" not a multiple of resource alignment %#"PRIx64".\n",
+                heap_offset, object->placed_alignment);
         hr = E_INVALIDARG;
         goto fail;
     }
@@ -5404,7 +5380,7 @@ static void vkd3d_get_metadata_buffer_view_for_resource_legacy(struct d3d12_devi
     view->flags = VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE | VKD3D_DESCRIPTOR_FLAG_NON_NULL;
 
     /* If we would need an SSBO offset buffer for whatever reason, just fallback to a typed view instead. */
-    if (view_format == DXGI_FORMAT_UNKNOWN)
+    if (view_format == DXGI_FORMAT_UNKNOWN && (view->va & 3) == 0)
         if (view->va & (device->device_info.properties2.properties.limits.minStorageBufferOffsetAlignment - 1))
             view->dxgi_format = DXGI_FORMAT_R32_UINT;
 }
@@ -5414,13 +5390,23 @@ static DXGI_FORMAT vkd3d_structured_srv_to_texel_buffer_dxgi_format(unsigned int
     /* If AMD reads a structured buffer as a texel buffer, it's effectively
      * the same stride that is read. NV seems to use the largest texel buffer type
      * that cleanly subdivides the large stride. For strides <= 16, this is easy,
-     * but for strides > 16, it gets a little more complicated. */
+     * but for strides > 16, it gets a little more complicated.
+     * However, if we need to read an SSBO as a texel buffer (sparse feedback on SSBO is a possible case),
+     * this will not work, since we expect it to be 32-bit.
+     * Descriptor heap for NV is effectively purely R32_UINT alias too.
+     * We cannot get perfect match with native, so do the simple thing we used to do.
+     * To enable this path again, we'd need some mechanism to teach dxil-spirv about the texel buffer type mapping first.
+     */
+
+#if 0
     if ((stride & 15) == 0)
         return DXGI_FORMAT_R32G32B32A32_UINT;
     if (stride % 12 == 0)
         return DXGI_FORMAT_R32G32B32_UINT;
     if ((stride & 7) == 0)
         return DXGI_FORMAT_R32G32_UINT;
+#endif
+
     if ((stride & 3) == 0)
         return DXGI_FORMAT_R32_UINT;
 
@@ -6644,7 +6630,7 @@ static void vkd3d_create_buffer_srv(vkd3d_cpu_descriptor_va_t desc_va,
             /* We implement this as a raw VA in the aux buffer. */
             VkDeviceAddress *raw_addresses = d.heap->raw_va_aux_buffer.host_ptr;
             uint32_t descriptor_index = d.offset;
-            raw_addresses[descriptor_index] = desc->RaytracingAccelerationStructure.Location;
+            raw_addresses[descriptor_index] = va;
             d.view->info.buffer.flags = VKD3D_DESCRIPTOR_FLAG_RAW_VA_AUX_BUFFER |
                     VKD3D_DESCRIPTOR_FLAG_NON_NULL;
             d.types->set_info_mask = 0;
@@ -9770,6 +9756,7 @@ static HRESULT d3d12_descriptor_heap_init_data_buffer(struct d3d12_descriptor_he
             device->device_info.properties2.properties.limits.nonCoherentAtomSize);
     VkDeviceSize raw_va_buffer_size = 0, offset_buffer_size = 0;
     VKD3D_UNUSED VkDeviceSize descriptor_heap_info_size = 0;
+    VkMemoryAllocateFlags allocate_flags = 0;
     VkMemoryPropertyFlags property_flags;
     D3D12_RESOURCE_DESC1 buffer_desc;
     VkDeviceSize buffer_size, offset;
@@ -9822,8 +9809,11 @@ static HRESULT d3d12_descriptor_heap_init_data_buffer(struct d3d12_descriptor_he
 
         property_flags = device->memory_info.descriptor_heap_memory_properties;
 
+        if (device->device_info.zero_initialize_device_memory_features.zeroInitializeDeviceMemory)
+            allocate_flags |= VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
+
         if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, descriptor_heap->vk_buffer,
-                property_flags, 0, &descriptor_heap->device_allocation)))
+                property_flags, allocate_flags, &descriptor_heap->device_allocation)))
             return hr;
 
         if ((vr = VK_CALL(vkMapMemory(device->vk_device, descriptor_heap->device_allocation.vk_memory,
@@ -9832,6 +9822,9 @@ static HRESULT d3d12_descriptor_heap_init_data_buffer(struct d3d12_descriptor_he
             ERR("Failed to map buffer, vr %d.\n", vr);
             return hresult_from_vk_result(vr);
         }
+
+        if (!(allocate_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT))
+            memset(descriptor_heap->host_memory, 0, buffer_size);
     }
     else
     {
@@ -11122,12 +11115,27 @@ static uint32_t vkd3d_memory_info_filter_sysmem_memory_types(struct d3d12_device
     return result_mask;
 }
 
+static bool d3d12_device_supports_cached_coherent_buffer(struct d3d12_device *device, uint32_t buffer_type_mask)
+{
+    while (buffer_type_mask)
+    {
+        const VkMemoryPropertyFlags cached_coherent =
+                VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        unsigned int type_index = vkd3d_bitmask_iter32(&buffer_type_mask);
+        if ((device->memory_properties.memoryTypes[type_index].propertyFlags & cached_coherent) == cached_coherent)
+            return true;
+    }
+
+    return false;
+}
+
 HRESULT vkd3d_memory_info_init(struct vkd3d_memory_info *info,
         struct d3d12_device *device)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     VkDeviceBufferMemoryRequirements buffer_requirement_info;
     VkDeviceImageMemoryRequirements image_requirement_info;
+    VkBufferUsageFlags2CreateInfo buffer_usage;
     VkMemoryRequirements2 memory_requirements;
     struct vkd3d_memory_topology topology;
     VkBufferCreateInfo buffer_info;
@@ -11164,31 +11172,24 @@ HRESULT vkd3d_memory_info_init(struct vkd3d_memory_info *info,
     memory_requirements.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
     memory_requirements.pNext = NULL;
 
+    memset(&buffer_usage, 0, sizeof(buffer_usage));
+    buffer_usage.sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO;
+    buffer_usage.usage = vkd3d_device_get_buffer_usage(device, NULL);
+
     memset(&buffer_info, 0, sizeof(buffer_info));
     buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     buffer_info.size = 65536;
-    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-            VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-            VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
-            VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
-
-    if (device->device_info.acceleration_structure_features.accelerationStructure)
-    {
-        /* Caps are not necessarily overridden yet.
-         * Enabling RTAS should not change acceptable memory mask, but to be safe ... */
-        buffer_info.usage |=
-                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
-                VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR |
-                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
-    }
+    vk_prepend_struct(&buffer_info, &buffer_usage);
 
     VK_CALL(vkGetDeviceBufferMemoryRequirements(device->vk_device, &buffer_requirement_info, &memory_requirements));
     buffer_type_mask = memory_requirements.memoryRequirements.memoryTypeBits;
+
+    if (!d3d12_device_supports_cached_coherent_buffer(device, buffer_type_mask))
+    {
+        /* We should probably fail this device creation, but let things limp along for now. */
+        ERR("Device does not support cached coherent memory types. This will likely lead to extremely bad performance for readbacks.\n"
+            "D3D12 requires coherent memory for all mapped memory.\n");
+    }
 
     memset(&image_info, 0, sizeof(image_info));
     image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;

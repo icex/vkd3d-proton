@@ -1,6 +1,4 @@
 vkd3d_shaders =[
-  'shaders/fs_empty.frag',
-
   'shaders/cs_clear_uav_buffer_float.comp',
   'shaders/cs_clear_uav_buffer_raw.comp',
   'shaders/cs_clear_uav_buffer_uint.comp',
@@ -20,6 +18,9 @@ vkd3d_shaders =[
   'shaders/cs_resolve_binary_queries.comp',
   'shaders/cs_resolve_predicate.comp',
   'shaders/cs_resolve_query.comp',
+
+  'shaders/cs_copy_buffer_to_emulated_d24.comp',
+  'shaders/cs_copy_emulated_d24_to_buffer.comp',
 
   'shaders/fs_copy_image_float.frag',
   'shaders/fs_copy_image_uint.frag',
@@ -71,6 +72,7 @@ vkd3d_src = [
   'command_queue_vkd3d_ext.c',
   'd3dkmt.c',
   'device.c',
+  'device_workarounds.c',
   'device_vkd3d_ext.c',
   'heap.c',
   'memory.c',
@@ -116,7 +118,19 @@ if enable_profiling
   vkd3d_src += ['timestamp_profiler.c']
 endif
 
-vkd3d_lib = static_library('vkd3d-proton', vkd3d_src, glsl_generator.process(vkd3d_shaders), vkd3d_build, vkd3d_version,
+workaround_db = get_option('app_workaround_db')
+if workaround_db == ''
+  workaround_db = 'vkd3d_proton_app_workarounds.json'
+endif
+
+app_db = get_option('app_db')
+if app_db == ''
+  app_db = 'vkd3d_proton_app_db.txt'
+endif
+
+vkd3d_lib = static_library('vkd3d-proton', vkd3d_src, glsl_generator.process(vkd3d_shaders),
+  workaround_generator.process(workaround_db),
+  db_generator.process(app_db), vkd3d_build, vkd3d_version,
   dependencies        : [ vkd3d_common_dep, vkd3d_shader_dep ] + vkd3d_extra_libs,
   include_directories : vkd3d_private_includes)
 

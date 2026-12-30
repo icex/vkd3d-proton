@@ -264,8 +264,6 @@ struct dxgi_vk_swap_chain
 
         struct vkd3d_swapchain_info pipeline;
 
-        uint32_t is_occlusion_state; /* Updated atomically. */
-
         /* State tracking in present tasks on how to deal with swapchain recreation. */
         bool force_swapchain_recreation;
         bool is_surface_lost;
@@ -399,7 +397,7 @@ static void dxgi_vk_swap_chain_wait_acquire_semaphore(struct dxgi_vk_swap_chain 
     if (vr < 0)
     {
         ERR("Failed to submit, vr %d\n", vr);
-        VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST);
+        VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
     }
     vkd3d_queue_release(chain->queue->vkd3d_queue);
 
@@ -623,7 +621,7 @@ static ULONG STDMETHODCALLTYPE dxgi_vk_swap_chain_AddRef(IDXGIVkSwapChain2 *ifac
     {
         dxgi_vk_swap_chain_incref(chain);
         ID3D12CommandQueue_AddRef(&chain->queue->ID3D12CommandQueue_iface);
-        d3d12_device_register_swapchain(chain->queue->device, chain);
+        d3d12_device_register_low_latency_swapchain(chain->queue->device, chain);
     }
 
     return refcount;
@@ -644,10 +642,7 @@ static ULONG STDMETHODCALLTYPE dxgi_vk_swap_chain_Release(IDXGIVkSwapChain2 *ifa
         /* Calling this from the submission thread will result in a deadlock, so
          * drain the swapchain queue now. */
         dxgi_vk_swap_chain_drain_queue(chain);
-
-        if (device->vk_info.NV_low_latency2)
-            d3d12_device_remove_swapchain(device, chain);
-
+        d3d12_device_remove_low_latency_swapchain(device, chain);
         dxgi_vk_swap_chain_decref(chain);
         ID3D12CommandQueue_Release(&queue->ID3D12CommandQueue_iface);
     }
@@ -1006,48 +1001,6 @@ static void dxgi_vk_swap_chain_set_hdr_metadata(struct dxgi_vk_swap_chain *chain
     VK_CALL(vkSetHdrMetadataEXT(chain->queue->device->vk_device, 1, &chain->present.vk_swapchain, &hdr_metadata));
 }
 
-#ifdef _WIN32
-static bool dxgi_vk_swap_chain_present_task_is_idle(struct dxgi_vk_swap_chain *chain)
-{
-    uint64_t presented_count = vkd3d_atomic_uint64_load_explicit(&chain->present.present_count, vkd3d_memory_order_acquire);
-    return presented_count == chain->user.present_count;
-}
-
-static bool dxgi_vk_swap_chain_is_occluded(struct dxgi_vk_swap_chain *chain)
-{
-    const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
-    VkPhysicalDevice vk_physical_device = chain->queue->device->vk_physical_device;
-    VkSurfaceCapabilitiesKHR surface_caps;
-
-    VK_CALL(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk_physical_device, chain->vk_surface, &surface_caps));
-    /* Win32 jank, when these are 0 we cannot create a swapchain. */
-    return surface_caps.maxImageExtent.width == 0 || surface_caps.maxImageExtent.height == 0;
-}
-#endif
-
-static bool dxgi_vk_swap_chain_present_is_occluded(struct dxgi_vk_swap_chain *chain)
-{
-#ifdef _WIN32
-    if (dxgi_vk_swap_chain_present_task_is_idle(chain))
-    {
-        /* Query the surface directly. */
-        chain->present.is_occlusion_state = dxgi_vk_swap_chain_is_occluded(chain);
-        return chain->present.is_occlusion_state != 0;
-    }
-    else
-    {
-        /* If presentation requests are pending it is not safe to access the surface directly
-         * without adding tons of locks everywhere,
-         * so rely on observed behavior from presentation thread. */
-        return vkd3d_atomic_uint32_load_explicit(&chain->present.is_occlusion_state, vkd3d_memory_order_relaxed) != 0;
-    }
-#else
-	/* Irrelevant on native build. */
-	(void)chain;
-	return false;
-#endif
-}
-
 static void dxgi_vk_swap_chain_present_callback(void *chain);
 
 static void dxgi_vk_swap_chain_wait_internal_handle(struct dxgi_vk_swap_chain *chain, bool low_latency_enable)
@@ -1129,8 +1082,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_Present(IDXGIVkSwapChain2 *i
             iface, SyncInterval, PresentFlags, pPresentParameters);
     (void)pPresentParameters;
 
-    if (dxgi_vk_swap_chain_present_is_occluded(chain))
-        return DXGI_STATUS_OCCLUDED;
+    /* Defer this to DXVK DXGI since it checks the HWND directly. */
     if (PresentFlags & DXGI_PRESENT_TEST)
         return S_OK;
 
@@ -1714,13 +1666,7 @@ static void dxgi_vk_swap_chain_destroy_swapchain_in_present_task(struct dxgi_vk_
     chain->present.current_backbuffer_index = UINT32_MAX;
 
     if (chain->queue->device->vk_info.NV_low_latency2)
-    {
-        spinlock_acquire(&chain->queue->device->low_latency_swapchain_spinlock);
-        chain->queue->device->swapchain_info.vk_swapchain_count--;
-        spinlock_release(&chain->queue->device->low_latency_swapchain_spinlock);
-
         pthread_mutex_unlock(&chain->present.low_latency_swapchain_lock);
-    }
 }
 
 static VkColorSpaceKHR convert_color_space(DXGI_COLOR_SPACE_TYPE dxgi_color_space)
@@ -1739,44 +1685,59 @@ static VkColorSpaceKHR convert_color_space(DXGI_COLOR_SPACE_TYPE dxgi_color_spac
     }
 }
 
-static bool dxgi_vk_swap_chain_accept_format(const VkSurfaceFormatKHR *format, VkFormat vk_format)
+static unsigned int get_present_format_bit_depth(VkFormat format)
 {
-    if (vk_format == VK_FORMAT_UNDEFINED)
+    switch (format)
     {
-        switch (format->format)
-        {
-            case VK_FORMAT_R8G8B8A8_UNORM:
-            case VK_FORMAT_B8G8R8A8_UNORM:
-            case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
-                return true;
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+            return 8;
 
-            default:
-                return false;
-        }
-    }
-    else
-    {
-        return format->format == vk_format;
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            return 10;
+
+        default:
+            return 0;
     }
 }
 
+/* Presentation blits or draws into the swapchain image, so if there is no exact match,
+ * any format with the same bit depth works regardless of channel order.
+ * Mesa on X11 at 30-bit color depth exposes only A2R10G10B10 while DXGI R10G10B10A2 maps to A2B10G10R10. */
 static bool dxgi_vk_swap_chain_find_surface_format(struct dxgi_vk_swap_chain *chain, VkFormat vk_format,
         VkColorSpaceKHR color_space, VkSurfaceFormatKHR *format)
 {
+    unsigned int bit_depth = get_present_format_bit_depth(vk_format);
+    const VkSurfaceFormatKHR *surface_format;
     bool ret = false;
     uint32_t i;
 
     pthread_mutex_lock(&chain->properties.lock);
     dxgi_vk_swap_chain_update_formats_locked(chain, false);
+
     for (i = 0; i < chain->properties.format_count && !ret; i++)
     {
-        if (dxgi_vk_swap_chain_accept_format(&chain->properties.formats[i], vk_format) &&
-                chain->properties.formats[i].colorSpace == color_space)
+        surface_format = &chain->properties.formats[i];
+        if (surface_format->colorSpace == color_space && surface_format->format == vk_format)
         {
-            *format = chain->properties.formats[i];
+            *format = *surface_format;
             ret = true;
         }
     }
+
+    for (i = 0; i < chain->properties.format_count && !ret; i++)
+    {
+        surface_format = &chain->properties.formats[i];
+        if (surface_format->colorSpace == color_space && bit_depth &&
+            get_present_format_bit_depth(surface_format->format) == bit_depth)
+        {
+            *format = *surface_format;
+            ret = true;
+        }
+    }
+
     pthread_mutex_unlock(&chain->properties.lock);
     return ret;
 }
@@ -1791,10 +1752,12 @@ static bool dxgi_vk_swap_chain_select_format(struct dxgi_vk_swap_chain *chain, V
 
     /* If we're using sRGB swapchains, we can fallback.
      * Usually happens for RGBA8 or 10-bit UNORM and display does not support it as a present format.
-     * This can be trivially worked around by selecting e.g. BGRA8. */
+     * This can be trivially worked around by selecting e.g. BGRA8.
+     * Mesa on X11 at 30-bit color depth exposes only A2B10G10R10 UNORM. */
     if (vk_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
     {
-        return dxgi_vk_swap_chain_find_surface_format(chain, VK_FORMAT_UNDEFINED, vk_color_space, format);
+        return dxgi_vk_swap_chain_find_surface_format(chain, VK_FORMAT_B8G8R8A8_UNORM, vk_color_space, format) ||
+                dxgi_vk_swap_chain_find_surface_format(chain, VK_FORMAT_A2B10G10R10_UNORM_PACK32, vk_color_space, format);
     }
     else
     {
@@ -2089,7 +2052,6 @@ static void dxgi_vk_swap_chain_recreate_swapchain_in_present_task(struct dxgi_vk
     VkSurfaceFormatKHR surface_format;
     VkImageViewCreateInfo view_info;
     uint32_t override_image_count;
-    bool new_occlusion_state;
     char count_env[16];
     VkResult vr;
     uint32_t i;
@@ -2099,6 +2061,10 @@ static void dxgi_vk_swap_chain_recreate_swapchain_in_present_task(struct dxgi_vk
     /* Don't bother if we've observed ERROR_SURFACE_LOST. */
     if (chain->present.is_surface_lost)
         return;
+
+    /* Hard evidence that we're going ahead with swapchain creation, demote any existing LL2 chain
+     * that is not ourselves. */
+    d3d12_device_notify_vk_swapchain_creation(chain->queue->device, chain);
 
     /* If we fail to query formats we are hosed, treat it as a SURFACE_LOST scenario. */
     pthread_mutex_lock(&chain->properties.lock);
@@ -2115,12 +2081,9 @@ static void dxgi_vk_swap_chain_recreate_swapchain_in_present_task(struct dxgi_vk
     VK_CALL(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk_physical_device, chain->vk_surface, &surface_caps));
     dxgi_vk_swap_chain_update_wait_timing_capabilities(chain);
 
-    /* Win32 quirk. Minimized windows have maximum extents of zero. */
-    new_occlusion_state = surface_caps.maxImageExtent.width == 0 || surface_caps.maxImageExtent.height == 0;
-    vkd3d_atomic_uint32_store_explicit(&chain->present.is_occlusion_state, (uint32_t)new_occlusion_state, vkd3d_memory_order_relaxed);
-
-    /* There is nothing to do. We'll do a dummy present. */
-    if (new_occlusion_state)
+    /* Win32 quirk. Minimized windows have maximum extents of zero.
+     * Nothing we can do about it. We'll do a dummy present which pumps latency fences and such. */
+    if (surface_caps.maxImageExtent.width == 0 || surface_caps.maxImageExtent.height == 0)
         return;
 
     /* Sanity check, this cannot happen on Win32 surfaces, but could happen on Wayland. */
@@ -2283,18 +2246,6 @@ static void dxgi_vk_swap_chain_recreate_swapchain_in_present_task(struct dxgi_vk
     /* If low latency is supported restore the current low latency state now */
     if (chain->queue->device->vk_info.NV_low_latency2)
     {
-        struct d3d12_device *device = chain->queue->device;
-
-        spinlock_acquire(&device->low_latency_swapchain_spinlock);
-        device->swapchain_info.vk_swapchain_count++;
-
-        if (device->swapchain_info.vk_swapchain_count > 1 && device->swapchain_info.low_latency_swapchain)
-        {
-            dxgi_vk_swap_chain_decref(device->swapchain_info.low_latency_swapchain);
-            device->swapchain_info.low_latency_swapchain = NULL;
-        }
-        spinlock_release(&device->low_latency_swapchain_spinlock);
-
         dxgi_vk_swap_chain_set_low_latency_state(chain, &chain->present.low_latency_state);
         pthread_mutex_unlock(&chain->present.low_latency_swapchain_lock);
     }
@@ -2393,7 +2344,7 @@ static void dxgi_vk_swap_chain_present_signal_blit_semaphore(struct dxgi_vk_swap
     if (vr)
     {
         ERR("Failed to submit present discard, vr = %d.\n", vr);
-        VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST);
+        VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
     }
 }
 
@@ -2718,7 +2669,7 @@ static bool dxgi_vk_swap_chain_submit_blit(struct dxgi_vk_swap_chain *chain, uin
 
     vr = VK_CALL(vkQueueSubmit2(vk_queue, ARRAY_SIZE(submit_infos), submit_infos, VK_NULL_HANDLE));
     vkd3d_queue_release(chain->queue->vkd3d_queue);
-    VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST);
+    VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
 
     if (vr < 0)
     {
@@ -2988,7 +2939,7 @@ static void dxgi_vk_swap_chain_present_iteration(struct dxgi_vk_swap_chain *chai
         return;
 
     vr = dxgi_vk_swap_chain_try_acquire_next_image(chain);
-    VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST);
+    VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
 
     /* Handle any errors and retry as needed. If we cannot make meaningful forward progress, just give up and retry later. */
     if (vr == VK_SUBOPTIMAL_KHR || vr < 0)
@@ -3119,7 +3070,7 @@ static void dxgi_vk_swap_chain_present_iteration(struct dxgi_vk_swap_chain *chai
                 VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV, false);
     }
 
-    VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST);
+    VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
 
     if (vr == VK_SUCCESS && vk_result != VK_SUCCESS)
         vr = vk_result;
@@ -3140,7 +3091,8 @@ static void dxgi_vk_swap_chain_present_iteration(struct dxgi_vk_swap_chain *chai
     if (vr < 0)
         dxgi_vk_swap_chain_destroy_swapchain_in_present_task(chain);
 
-    if (vr == VK_ERROR_OUT_OF_DATE_KHR)
+    /* Full timing queue should never happen, but if it does anyway ... */
+    if (vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT)
     {
         if (retry_counter < 3)
             dxgi_vk_swap_chain_present_iteration(chain, present_count, retry_counter + 1);
@@ -3322,7 +3274,7 @@ static void dxgi_vk_swap_chain_update_past_presentation(struct dxgi_vk_swap_chai
         }
     }
 
-    delta = (int64_t)time - (int64_t)chain->timing.calibration[i][1];
+    delta = (int64_t)time - (int64_t)calibration[1];
 
 #ifdef _WIN32
     {
@@ -3332,7 +3284,7 @@ static void dxgi_vk_swap_chain_update_past_presentation(struct dxgi_vk_swap_chai
     }
 #endif
 
-    time = chain->timing.calibration[i][0] + delta;
+    time = calibration[0] + delta;
 
     if (present_count > chain->frame_statistics.count)
     {
@@ -3436,10 +3388,10 @@ static void dxgi_vk_swap_chain_update_frame_statistics(struct dxgi_vk_swap_chain
 {
     uint64_t time;
 
-    if (chain->present.timing)
+    if (chain->present.timing && present_id)
     {
         dxgi_vk_swap_chain_poll_past_presentation(chain);
-        if (chain->frame_statistics.count < present_count && present_id)
+        if (chain->frame_statistics.count < present_count)
         {
             /* Vulkan spec does not guarantee this, but it's unclear if we are allowed to
              * skip or arbitrarily delay reports in DXGI.
@@ -3958,8 +3910,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_factory_CreateSwapChain(IDXG
         return hr;
     }
 
-    if (chain->queue->device->vk_info.NV_low_latency2)
-        d3d12_device_register_swapchain(chain->queue->device, chain);
+    d3d12_device_register_low_latency_swapchain(chain->queue->device, chain);
 
     *ppSwapchain = (IDXGIVkSwapChain*)&chain->IDXGIVkSwapChain_iface;
     return S_OK;
