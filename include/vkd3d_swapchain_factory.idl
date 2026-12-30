@@ -49,6 +49,19 @@ interface IDXGIVkSurfaceFactory : IUnknown {
         VkSurfaceKHR *pSurface);
 };
 
+/* Implemented by the surface factory of a DXGI that can show a picture with black bars.
+ * To be called for each frame. */
+[
+    object,
+    local,
+    uuid(5b1f0f0e-6b0c-4d0e-9d6b-8f1c5a1f7c32)
+]
+interface IDXGIVkPictureShape : IDXGIVkSurfaceFactory {
+    BOOL KeepShape(
+        UINT Width,
+        UINT Height);
+};
+
 [
     object,
     local,
